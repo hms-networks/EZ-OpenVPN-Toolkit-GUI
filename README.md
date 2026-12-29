@@ -29,6 +29,33 @@ The app will auto-open in your browser at a local URL similar to:
 
 `http://127.0.0.1:8765/`
 
+## Command-Line Options
+
+Works with `python web_app.py` and the built executables.
+
+| Option | Description |
+| --- | --- |
+| `--port N` | Web UI TCP port (1-65535). Skips the port prompt and uses exactly this port (fails if it is in use). |
+| `--host ADDR` | Address to bind. Default `127.0.0.1`. |
+| `--no-browser` | Do not open a browser. |
+| `--no-idle-timeout` | Do not shut down after 90 seconds without web activity. |
+
+Without `--port`, the built executable asks for the port: a popup on a desktop session, or a terminal prompt (`Web UI port (1-65535) [8765]:`) when no display is available. When no display is available, the browser is not opened either.
+
+### Running On A Remote Server Over SSH
+
+```bash
+./EZ-OpenVPN-Toolkit-Web --port 8765 --no-idle-timeout
+```
+
+Then, from your own machine, open an SSH tunnel and browse to `http://127.0.0.1:8765/`:
+
+```bash
+ssh -L 8765:127.0.0.1:8765 user@server
+```
+
+Keep the default `--host 127.0.0.1` and use the tunnel. The Web GUI generates certificates and keys, so avoid exposing it directly with `--host 0.0.0.0`. On Linux the server needs `openssl` and `openvpn` installed.
+
 ## Build Windows Executable
 
 Use the provided build script:
