@@ -4884,22 +4884,72 @@ def _prompt_port_styled(default_port: int) -> int | None:
   return result["port"]
 
 
-def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) -> None:
+def _is_headless() -> bool:
+    """True on Linux sessions with no display (e.g. over ssh)."""
+    if sys.platform.startswith("linux"):
+        return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    return False
+
+
+def _prompt_port_terminal(default_port: int) -> int:
+    """Ask for the Web UI port on the terminal; falls back to the default when not interactive."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return default_port
+    while True:
+        try:
+            raw = input(f"Web UI port (1-65535) [{default_port}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(1)
+        if not raw:
+            return default_port
+        if raw.isdigit() and 1 <= int(raw) <= 65535:
+            return int(raw)
+        print("Port must be a number between 1 and 65535.")
+
+
+def _parse_args(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="EZ OpenVPN Toolkit Web GUI")
+    parser.add_argument("--port", type=int, help="Web UI TCP port (1-65535). Skips the port prompt.")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="Address to bind (default 127.0.0.1; reach it remotely via an ssh tunnel).")
+    parser.add_argument("--no-browser", action="store_true", help="Do not open a browser.")
+    parser.add_argument("--no-idle-timeout", action="store_true",
+                        help="Do not shut down after 90s without web activity.")
+    args = parser.parse_args(argv)
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    return args
+
+
+def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
+        explicit_port: bool = False, idle_shutdown: bool = True) -> None:
     setup_logging()
     _stop_previous_instance_if_needed()
 
-    if getattr(sys, "frozen", False):
+    headless = _is_headless()
+    if headless:
+        open_browser = False
+
+    if getattr(sys, "frozen", False) and not explicit_port:
       try:
-        chosen = _prompt_port_styled(port)
-        if chosen is not None:
-          port = int(chosen)
+        if headless:
+          port = _prompt_port_terminal(port)
+        else:
+          chosen = _prompt_port_styled(port)
+          if chosen is not None:
+            port = int(chosen)
+      except SystemExit:
+        raise
       except Exception:
-        # Fall back to default port if popup fails.
-        pass
+        # Popup failed: ask on the terminal instead of silently using the default.
+        port = _prompt_port_terminal(port)
 
     server = None
     last_error = None
-    for candidate in range(port, port + 20):
+    for candidate in range(port, port + (1 if explicit_port else 20)):
         try:
             server = ThreadingHTTPServer((host, candidate), ToolkitHandler)
             port = candidate
@@ -4913,7 +4963,8 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) ->
     _touch_activity()
     _write_instance_lock(port)
     atexit.register(_remove_instance_lock)
-    _start_idle_shutdown_watcher(server)
+    if idle_shutdown:
+        _start_idle_shutdown_watcher(server)
 
     url = f"http://{host}:{port}/"
     print(f"EZ OpenVPN Toolkit Web GUI is running at {url}")
@@ -4929,4 +4980,11 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True) ->
 
 
 if __name__ == "__main__":
-    run()
+    _args = _parse_args()
+    run(
+        host=_args.host,
+        port=_args.port or 8765,
+        open_browser=not _args.no_browser,
+        explicit_port=_args.port is not None,
+        idle_shutdown=not _args.no_idle_timeout,
+    )
