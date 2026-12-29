@@ -20,6 +20,8 @@ import atexit
 import contextlib
 import ctypes
 import csv
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -43,6 +45,7 @@ import webbrowser
 import zipfile
 import xml.etree.ElementTree as ET
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -1673,6 +1676,94 @@ def _prune_jobs() -> None:
 threading.Thread(target=_prune_jobs, daemon=True).start()
 
 
+# ---------------------------------------------------------------------------
+# Optional password protection for the Web GUI
+# ---------------------------------------------------------------------------
+_AUTH: dict | None = None          # {"salt": bytes, "hash": bytes} when enabled
+_SESSIONS: dict[str, float] = {}   # session token -> expiry timestamp
+_SESSIONS_LOCK = threading.Lock()
+_SESSION_TTL_SECONDS = 12 * 3600
+_LOGIN_FAILS: list[float] = []
+_LOGIN_FAIL_LIMIT = 5              # failures allowed ...
+_LOGIN_FAIL_WINDOW = 60            # ... per this many seconds
+_SESSION_COOKIE = "ez_session"
+_MIN_PASSWORD_LENGTH = 8
+
+
+def _set_password(password: str) -> None:
+    global _AUTH
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000)
+    _AUTH = {"salt": salt, "hash": digest}
+
+
+def _check_password(password: str) -> bool:
+    if _AUTH is None:
+        return True
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), _AUTH["salt"], 200_000)
+    return hmac.compare_digest(digest, _AUTH["hash"])
+
+
+def _login_rate_limited() -> bool:
+    now = time.time()
+    with _SESSIONS_LOCK:
+        _LOGIN_FAILS[:] = [t for t in _LOGIN_FAILS if now - t < _LOGIN_FAIL_WINDOW]
+        return len(_LOGIN_FAILS) >= _LOGIN_FAIL_LIMIT
+
+
+def _record_login_failure() -> None:
+    with _SESSIONS_LOCK:
+        _LOGIN_FAILS.append(time.time())
+
+
+def _new_session() -> str:
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _SESSIONS_LOCK:
+        for key in [k for k, exp in _SESSIONS.items() if exp < now]:
+            del _SESSIONS[key]
+        _SESSIONS[token] = now + _SESSION_TTL_SECONDS
+    return token
+
+
+def _session_valid(token: str) -> bool:
+    if not token:
+        return False
+    with _SESSIONS_LOCK:
+        expiry = _SESSIONS.get(token)
+        if expiry is None:
+            return False
+        if expiry < time.time():
+            del _SESSIONS[token]
+            return False
+        return True
+
+
+LOGIN_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EZ OpenVPN Toolkit - Sign in</title>
+<link rel="icon" href="/favicon.ico" type="image/x-icon">
+<style>
+ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+      background:#0f1b2a;color:#e7eef8;font-family:system-ui,Segoe UI,sans-serif}
+ form{background:#16263a;padding:28px 30px;border-radius:10px;width:320px;
+      box-shadow:0 8px 30px rgba(0,0,0,.4)}
+ h1{font-size:18px;margin:0 0 4px} p{margin:0 0 16px;color:#a9bad0;font-size:13px}
+ input{width:100%;box-sizing:border-box;padding:10px;border-radius:6px;border:1px solid #2d3f57;
+       background:#0b1420;color:#f1f5fb;font-size:15px}
+ button{margin-top:14px;width:100%;padding:10px;border:0;border-radius:6px;background:#1f8da6;
+        color:#fff;font-size:15px;cursor:pointer}
+ .err{color:#ff8a8a;font-size:13px;margin-top:10px;min-height:16px}
+</style></head><body>
+<form method="post" action="/login">
+ <h1>EZ OpenVPN Toolkit</h1><p>Enter the password set when the server was started.</p>
+ <input type="password" name="password" autofocus autocomplete="current-password" placeholder="Password">
+ <button type="submit">Sign in</button>
+ <div class="err">__ERROR__</div>
+</form></body></html>"""
+
+
 class ToolkitHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
@@ -1684,19 +1775,17 @@ class ToolkitHandler(BaseHTTPRequestHandler):
     def _is_valid_local_host(self) -> bool:
         """Only accept requests addressed to this local server."""
         host = self.headers.get("Host", "")
-        expected_port = self.server.server_port
 
         try:
             parsed = urlparse(f"//{host}")
             hostname = (parsed.hostname or "").lower()
-            port = parsed.port
+            parsed.port  # validates the port syntax
         except ValueError:
             return False
 
-        return (
-            hostname in {"127.0.0.1", "localhost"}
-            and port == expected_port
-        )
+        # The port is not compared: an ssh tunnel may expose the server on a
+        # different local port. The hostname check is what stops DNS rebinding.
+        return hostname in {"127.0.0.1", "localhost"}
 
     def _is_valid_origin(self) -> bool:
         """Reject cross-origin browser requests."""
@@ -1710,7 +1799,6 @@ class ToolkitHandler(BaseHTTPRequestHandler):
                 parsed.scheme == "http"
                 and (parsed.hostname or "").lower()
                 in {"127.0.0.1", "localhost"}
-                and parsed.port == self.server.server_port
             )
         except ValueError:
             return False
@@ -1733,9 +1821,81 @@ class ToolkitHandler(BaseHTTPRequestHandler):
 
         return True
 
-    def do_GET(self):
+    def _is_authenticated(self) -> bool:
+        if _AUTH is None:
+            return True
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return False
+        try:
+            cookie = SimpleCookie(raw)
+        except Exception:
+            return False
+        morsel = cookie.get(_SESSION_COOKIE)
+        return bool(morsel) and _session_valid(morsel.value)
+
+    def _require_auth(self, path: str) -> bool:
+        """Return True if the request may proceed; otherwise send a 401/redirect."""
+        if path == "/favicon.ico" or self._is_authenticated():
+            return True
+        if path.startswith("/api/"):
+            self._send_json({"error": "Authentication required."}, HTTPStatus.UNAUTHORIZED)
+        else:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", "/login")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        return False
+
+    def _send_login(self, error: str = "", status=HTTPStatus.OK):
+        body = LOGIN_HTML.replace("__ERROR__", html.escape(error)).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_login(self):
         _touch_activity()
+        length = min(int(self.headers.get("Content-Length", "0") or "0"), 4096)
+        form = parse_qs(self.rfile.read(length).decode("utf-8", "replace")) if length else {}
+        password = form.get("password", [""])[0]
+        if _login_rate_limited():
+            return self._send_login(
+                "Too many failed attempts. Wait a minute and try again.",
+                HTTPStatus.TOO_MANY_REQUESTS,
+            )
+        if _check_password(password):
+            token = _new_session()
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/")
+            self.send_header(
+                "Set-Cookie",
+                f"{_SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={_SESSION_TTL_SECONDS}",
+            )
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        _record_login_failure()
+        time.sleep(1)
+        logging.warning("Failed Web GUI login attempt.")
+        return self._send_login("Incorrect password.", HTTPStatus.UNAUTHORIZED)
+
+    def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/login":
+            _touch_activity()
+            if _AUTH is None or self._is_authenticated():
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            return self._send_login()
+        if not self._require_auth(parsed.path):
+            return
+        _touch_activity()
         if parsed.path == "/":
             return self._send_html(INDEX_HTML)
         if parsed.path.startswith("/api/screenshots/"):
@@ -1808,6 +1968,11 @@ class ToolkitHandler(BaseHTTPRequestHandler):
         return self._send_json({"error": "Not found."}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self):
+        post_path = urlparse(self.path).path
+        if post_path == "/login" and _AUTH is not None:
+            return self._handle_login()
+        if not self._require_auth(post_path):
+            return
         _touch_activity()
         if self.headers.get("X-CSRF-Token") != _CSRF_TOKEN:
             return self._send_json({"error": "Forbidden."}, HTTPStatus.FORBIDDEN)
@@ -4908,6 +5073,54 @@ def _prompt_port_terminal(default_port: int) -> int:
         print("Port must be a number between 1 and 65535.")
 
 
+def _prompt_new_password() -> str:
+    """Ask for a new Web UI password on the terminal (entered twice, not echoed)."""
+    import getpass
+
+    while True:
+        try:
+            first = getpass.getpass(f"Set a Web UI password (min {_MIN_PASSWORD_LENGTH} characters): ")
+            if len(first) < _MIN_PASSWORD_LENGTH:
+                print(f"Password must be at least {_MIN_PASSWORD_LENGTH} characters.")
+                continue
+            if getpass.getpass("Confirm password: ") != first:
+                print("Passwords do not match.")
+                continue
+            return first
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(1)
+
+
+def _configure_password(host: str, headless: bool, no_password: bool, ask_password: bool) -> None:
+    """Decide whether the Web GUI is password protected and set the password."""
+    env_password = os.environ.get("EZ_OVPN_PASSWORD", "")
+    interactive = bool(sys.stdin and sys.stdin.isatty())
+    loopback = host in ("127.0.0.1", "localhost", "::1")
+
+    if no_password:
+        if not loopback:
+            raise SystemExit("Refusing --no-password together with a non-loopback --host.")
+        return
+
+    if env_password:
+        if len(env_password) < _MIN_PASSWORD_LENGTH:
+            raise SystemExit(
+                f"EZ_OVPN_PASSWORD must be at least {_MIN_PASSWORD_LENGTH} characters."
+            )
+        _set_password(env_password)
+        return
+
+    if headless or ask_password or not loopback:
+        if not interactive:
+            raise SystemExit(
+                "A password is required but no terminal is available. Set the "
+                "EZ_OVPN_PASSWORD environment variable, or pass --no-password "
+                "(loopback only)."
+            )
+        _set_password(_prompt_new_password())
+
+
 def _parse_args(argv=None):
     import argparse
 
@@ -4916,6 +5129,10 @@ def _parse_args(argv=None):
     parser.add_argument("--host", default="127.0.0.1",
                         help="Address to bind (default 127.0.0.1; reach it remotely via an ssh tunnel).")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser.")
+    parser.add_argument("--no-password", action="store_true",
+                        help="Do not require a password (loopback only).")
+    parser.add_argument("--ask-password", action="store_true",
+                        help="Prompt for a password even on a desktop session (headless sessions always prompt).")
     parser.add_argument("--no-idle-timeout", action="store_true",
                         help="Do not shut down after 90s without web activity.")
     args = parser.parse_args(argv)
@@ -4925,7 +5142,8 @@ def _parse_args(argv=None):
 
 
 def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
-        explicit_port: bool = False, idle_shutdown: bool = True) -> None:
+        explicit_port: bool = False, idle_shutdown: bool = True,
+        no_password: bool = False, ask_password: bool = False) -> None:
     setup_logging()
     _stop_previous_instance_if_needed()
 
@@ -4946,6 +5164,10 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
       except Exception:
         # Popup failed: ask on the terminal instead of silently using the default.
         port = _prompt_port_terminal(port)
+
+    _configure_password(host, headless, no_password, ask_password)
+    if _AUTH is not None:
+        print("Password protection is ON. Sign in with the password you just set.")
 
     server = None
     last_error = None
@@ -4987,4 +5209,6 @@ if __name__ == "__main__":
         open_browser=not _args.no_browser,
         explicit_port=_args.port is not None,
         idle_shutdown=not _args.no_idle_timeout,
+        no_password=_args.no_password,
+        ask_password=_args.ask_password,
     )

@@ -39,8 +39,20 @@ Works with `python web_app.py` and the built executables.
 | `--host ADDR` | Address to bind. Default `127.0.0.1`. |
 | `--no-browser` | Do not open a browser. |
 | `--no-idle-timeout` | Do not shut down after 90 seconds without web activity. |
+| `--no-password` | Do not require a password. Only allowed with a loopback `--host`. |
+| `--ask-password` | Prompt for a password even on a desktop session. |
 
 Without `--port`, the built executable asks for the port: a popup on a desktop session, or a terminal prompt (`Web UI port (1-65535) [8765]:`) when no display is available. When no display is available, the browser is not opened either.
+
+### Password Protection
+
+When no display is available (for example over SSH), the executable asks for the port and then for a password (at least 8 characters, entered twice, not echoed). You enter the same password on the sign-in page when you open the Web GUI.
+
+- The password is kept in memory only (salted PBKDF2 hash) and is set again each time the app starts.
+- Every page and API call requires sign-in. A session lasts 12 hours or until the app restarts.
+- After 5 failed attempts in a minute, sign-in is blocked until the minute is up.
+- For unattended starts, set the `EZ_OVPN_PASSWORD` environment variable (at least 8 characters). Without a terminal and without this variable, a headless start is refused.
+- On a desktop session the app is not password protected unless you pass `--ask-password` or set `EZ_OVPN_PASSWORD`. A non-loopback `--host` always requires a password.
 
 ### Running On A Remote Server Over SSH
 
@@ -48,7 +60,7 @@ Without `--port`, the built executable asks for the port: a popup on a desktop s
 ./EZ-OpenVPN-Toolkit-Web --port 8765 --no-idle-timeout
 ```
 
-Then, from your own machine, open an SSH tunnel and browse to `http://127.0.0.1:8765/`:
+Enter the port and a password when prompted. Then, from your own machine, open an SSH tunnel and browse to `http://127.0.0.1:8765/` (the local port can differ from the server port, e.g. `-L 9000:127.0.0.1:8765` and `http://127.0.0.1:9000/`):
 
 ```bash
 ssh -L 8765:127.0.0.1:8765 user@server
