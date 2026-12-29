@@ -66,7 +66,7 @@ explicit-exit-notify 1
 data-ciphers {':'.join(data_ciphers)}
 data-ciphers-fallback {cipher}
 key-direction 0
-management 0.0.0.0 7505
+management 127.0.0.1 7505
 """
             )  # Removed leading and trailing newlines
 

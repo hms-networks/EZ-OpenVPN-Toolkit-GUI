@@ -1911,6 +1911,8 @@ class ToolkitHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "File not found."}, HTTPStatus.NOT_FOUND)
         if parsed.path == "/api/status":
             return self._send_json(status_payload())
+        if parsed.path == "/api/web-access":
+            return self._send_json(web_access_payload())
         if parsed.path == "/api/management/status":
             return self._send_json(MGMT_SESSION.status())
         if parsed.path == "/api/management/events":
@@ -2042,7 +2044,13 @@ class ToolkitHandler(BaseHTTPRequestHandler):
                 return self._send_json(result, HTTPStatus.OK)
             except Exception as exc:
                 return self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        if path == "/api/web-access/vpn-only":
+            try:
+                return self._send_json(switch_to_vpn_only(), HTTPStatus.OK)
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         routes = {
+            "/api/local-deploy": ("Deploy to this server", deploy_local_from_payload),
             "/api/initialize": ("Initialize server", initialize_from_payload),
             "/api/reinitialize": ("Re-Initialize server", reinitialize_from_payload),
             "/api/clients": ("Add clients", add_clients_from_payload),
@@ -2591,6 +2599,16 @@ INDEX_HTML = r"""<!doctype html>
             <button id="packageAnybusDefenderBtn" type="button" onclick="packageTarget('anybus_defender')">Generate Anybus Defender Deployment Package</button>
             <button id="packageAnybusDefenderGuideBtn" type="button" class="secondary help-btn" style="display:none;" onclick="openAnybusDefenderGuideModal()" title="Open Anybus Defender deployment guide" aria-label="Open Anybus Defender deployment guide">?</button>
           </div>
+        </div>
+        <div id="localServerPanel" class="panel" style="display:none;">
+          <h2 class="section-heading">This Machine</h2>
+          <div id="localServerNote" class="muted" style="margin-bottom:10px;"></div>
+          <div class="actions">
+            <button id="deployLocalBtn" type="button" onclick="deployLocal()">Deploy Server Setup To This Machine</button>
+            <button id="vpnOnlyBtn" type="button" class="secondary" onclick="switchVpnOnly()">Make Web UI VPN-Only</button>
+          </div>
+          <div id="localServerMsg" class="status-note" style="display:none;margin-top:10px;"></div>
+          <pre id="localServerOutput" style="display:none;white-space:pre-wrap;max-height:320px;overflow:auto;margin-top:10px;"></pre>
         </div>
         <div id="statusReadyArea">
         <div class="panel">
@@ -4710,6 +4728,106 @@ INDEX_HTML = r"""<!doctype html>
       }
     });
   </script>
+  <script>
+  (function () {
+    const panel = document.getElementById("localServerPanel");
+    if (!panel) return;
+    const note = document.getElementById("localServerNote");
+    const deployBtn = document.getElementById("deployLocalBtn");
+    const vpnBtn = document.getElementById("vpnOnlyBtn");
+    const msg = document.getElementById("localServerMsg");
+    const out = document.getElementById("localServerOutput");
+    const deployLabel = deployBtn.textContent;
+    let timer = null;
+    let deploying = false;
+
+    function setMsg(text, kind) {
+      msg.style.display = text ? "block" : "none";
+      msg.textContent = text || "";
+      msg.className = "status-note " + (kind || "");
+    }
+    function setOut(text) {
+      out.style.display = text ? "block" : "none";
+      out.textContent = text || "";
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch("/api/web-access");
+        if (!res.ok) return;
+        const d = await res.json();
+        panel.style.display = (d.linux && d.initialized) ? "" : "none";
+        const modeText = {loopback: "this machine only", public: "reachable from the network", vpn: "VPN only"}[d.mode] || d.mode;
+        note.textContent = `Web UI is listening on ${d.host}:${d.port} (${modeText}). ` +
+          (d.tunnel_ip ? `VPN tunnel address: ${d.tunnel_ip}.` : "VPN tunnel is not up on this machine.");
+        deployBtn.disabled = deploying;
+        vpnBtn.style.display = d.mode === "vpn" ? "none" : "";
+        let vpnTip = "";
+        if (!d.tunnel_ip) vpnTip = "Deploy the server to this machine and start OpenVPN first.";
+        else if (!d.password_set) vpnTip = "Restart the app with a password first.";
+        vpnBtn.disabled = !!vpnTip;
+        vpnBtn.title = vpnTip;
+      } catch (e) { /* ignore transient errors */ }
+    }
+
+    function pollDeploy(jobId) {
+      fetch("/api/jobs/" + jobId).then(r => r.json()).then(job => {
+        if (job.status === "running") { setTimeout(() => pollDeploy(jobId), 1500); return; }
+        deploying = false;
+        deployBtn.textContent = deployLabel;
+        setOut(job.output || "");
+        if (job.status === "complete") {
+          setMsg("Deployment finished. Check the output above for the summary.", "ok");
+        } else {
+          setMsg("Deployment failed: " + String(job.error || "").split("\n")[0], "err");
+        }
+        refresh();
+      }).catch(err => {
+        deploying = false;
+        deployBtn.textContent = deployLabel;
+        setMsg("Lost contact while deploying: " + err.message, "err");
+      });
+    }
+
+    window.deployLocal = function () {
+      if (deploying) return;
+      if (!confirm("Deploy the server setup to THIS machine?\n\n" +
+          "This installs OpenVPN if needed, copies the server files to /etc/openvpn/server, " +
+          "changes firewall and SELinux settings, enables IP forwarding and (re)starts the OpenVPN service. " +
+          "It needs root.")) return;
+      deploying = true;
+      deployBtn.disabled = true;
+      deployBtn.textContent = "Deploying...";
+      setOut("");
+      setMsg("Deploying... this can take a few minutes.", "pending");
+      api("/api/local-deploy", {}).then(data => pollDeploy(data.job_id)).catch(err => {
+        deploying = false;
+        deployBtn.disabled = false;
+        deployBtn.textContent = deployLabel;
+        setMsg("Could not start deployment: " + err.message, "err");
+      });
+    };
+
+    window.switchVpnOnly = function () {
+      if (!confirm("Make the Web UI VPN-only?\n\n" +
+          "It will stop listening on the public address and listen on this machine's VPN tunnel address instead. " +
+          "This page will disconnect; reconnect from a device that is on the VPN. " +
+          "The public firewall rule for the Web UI is removed.")) return;
+      vpnBtn.disabled = true;
+      setMsg("Switching...", "pending");
+      api("/api/web-access/vpn-only", {}).then(data => {
+        if (timer) clearInterval(timer);
+        setMsg("Switched. This page will stop responding. Connect to the VPN and open " + data.url, "ok");
+      }).catch(err => {
+        vpnBtn.disabled = false;
+        setMsg("Could not switch: " + err.message, "err");
+      });
+    };
+
+    refresh();
+    timer = setInterval(refresh, 15000);
+  })();
+  </script>
 </body>
 </html>
 """
@@ -4795,7 +4913,7 @@ def _start_idle_shutdown_watcher(server: ThreadingHTTPServer) -> None:
                     f"No web activity for {int(idle_for)}s; shutting down UI server."
                 )
                 with contextlib.suppress(Exception):
-                    server.shutdown()
+                    (_CURRENT_SERVER.get("server") or server).shutdown()
                 break
 
     threading.Thread(target=_watch, daemon=True).start()
@@ -5053,7 +5171,8 @@ def _prompt_port_styled(default_port: int) -> int | None:
 # ---------------------------------------------------------------------------
 # Optional firewall opening for remote access (Linux only)
 # ---------------------------------------------------------------------------
-_FIREWALL_UNDO: list = []   # callables that remove whatever rule we added
+_FIREWALL_UNDO: list = []   # (tag, callable) pairs that remove whatever rule we added
+_FW_ALLOW_PROMPT = True     # False once the app is running: never wait for a sudo password
 
 
 def _fw_run(cmd):
@@ -5061,7 +5180,7 @@ def _fw_run(cmd):
     full = list(cmd)
     if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
         full = ["sudo"] + full
-        if not (sys.stdin and sys.stdin.isatty()):
+        if not _FW_ALLOW_PROMPT or not (sys.stdin and sys.stdin.isatty()):
             full.insert(1, "-n")  # never hang on a password prompt
     return subprocess.run(full, capture_output=True, text=True, timeout=60)
 
@@ -5117,25 +5236,28 @@ def _detect_firewall() -> str | None:
     return None
 
 
-def _open_firewall(port: int, source: str | None) -> bool:
-    """Allow tcp/port (optionally only from `source`) until _cleanup_firewall() runs.
+def _open_firewall(port: int, source: str | None, interface: str | None = None,
+                   tag: str = "public") -> str:
+    """Allow tcp/port (optionally only from `source` / arriving on `interface`).
 
+    Returns "opened", "exists" (an identical rule was already there and is left
+    alone), "none" (no supported firewall, nothing to do) or "failed".
     Rules are added at runtime only where the backend supports it (firewalld),
-    and removed again on exit. An already-existing identical rule is left alone.
+    and removed again by _cleanup_firewall(tag) or on exit.
     """
     if not sys.platform.startswith("linux"):
         print("Firewall opening is only supported on Linux; skipping.")
-        return False
+        return "none"
 
     backend = _detect_firewall()
-    desc = f"tcp/{port} from {source or 'anywhere'}"
+    desc = f"tcp/{port} from {source or 'anywhere'}" + (f" on {interface}" if interface else "")
     if backend is None:
         print("No supported firewall (firewalld, ufw, iptables) found; nothing opened.")
-        return False
+        return "none"
 
     try:
         if backend == "firewalld":
-            dev = _default_route_device()
+            dev = interface or _default_route_device()
             zone = ""
             if dev:
                 r = _fw_run(["firewall-cmd", f"--get-zone-of-interface={dev}"])
@@ -5154,51 +5276,59 @@ def _open_firewall(port: int, source: str | None) -> bool:
             base = ["firewall-cmd", f"--zone={zone}"]
             if _fw_run(base + [q + arg]).returncode == 0:
                 print(f"Firewall (firewalld/{zone}): rule for {desc} already exists; leaving it as is.")
-                return True
+                return "exists"
             r = _fw_run(base + [add + arg])  # runtime only: gone after a firewalld reload/reboot
             if r.returncode != 0:
                 print(f"Could not open the firewall: {r.stderr.strip() or r.stdout.strip()}")
-                return False
-            _FIREWALL_UNDO.append(lambda: _fw_run(base + [rem + arg]))
+                return "failed"
+            _FIREWALL_UNDO.append((tag, lambda: _fw_run(base + [rem + arg])))
             print(f"Firewall (firewalld/{zone}): opened {desc} (runtime only; removed on exit).")
-            return True
+            return "opened"
 
         if backend == "ufw":
-            args = (["from", source] if source else []) + (
-                ["to", "any", "port", str(port), "proto", "tcp"] if source else [f"{port}/tcp"])
+            if source or interface:
+                args = (["in", "on", interface] if interface else []) + \
+                       (["from", source] if source else []) + \
+                       ["to", "any", "port", str(port), "proto", "tcp"]
+            else:
+                args = [f"{port}/tcp"]
             r = _fw_run(["ufw", "allow"] + args)
             if r.returncode != 0:
                 print(f"Could not open the firewall: {r.stderr.strip() or r.stdout.strip()}")
-                return False
+                return "failed"
             if "existing" in r.stdout.lower():
                 print(f"Firewall (ufw): rule for {desc} already exists; leaving it as is.")
-                return True
-            _FIREWALL_UNDO.append(lambda: _fw_run(["ufw", "delete", "allow"] + args))
+                return "exists"
+            _FIREWALL_UNDO.append((tag, lambda: _fw_run(["ufw", "delete", "allow"] + args)))
             print(f"Firewall (ufw): opened {desc} (removed on exit).")
-            return True
+            return "opened"
 
         # iptables
         tool = "ip6tables" if source and ":" in source else "iptables"
-        rule = ["INPUT", "-p", "tcp", "--dport", str(port)] + (["-s", source] if source else []) + ["-j", "ACCEPT"]
+        rule = ["INPUT"] + (["-i", interface] if interface else []) + \
+               ["-p", "tcp", "--dport", str(port)] + (["-s", source] if source else []) + ["-j", "ACCEPT"]
         if _fw_run([tool, "-C"] + rule).returncode == 0:
             print(f"Firewall ({tool}): rule for {desc} already exists; leaving it as is.")
-            return True
+            return "exists"
         r = _fw_run([tool, "-I", "INPUT", "1"] + rule[1:])
         if r.returncode != 0:
             print(f"Could not open the firewall: {r.stderr.strip() or r.stdout.strip()}")
-            return False
-        _FIREWALL_UNDO.append(lambda: _fw_run([tool, "-D"] + rule))
+            return "failed"
+        _FIREWALL_UNDO.append((tag, lambda: _fw_run([tool, "-D"] + rule)))
         print(f"Firewall ({tool}): opened {desc} (removed on exit; not saved to disk).")
-        return True
+        return "opened"
     except Exception as exc:
         print(f"Could not open the firewall: {exc}")
-        return False
+        return "failed"
 
 
-def _cleanup_firewall() -> None:
-    """Undo every rule added by _open_firewall(). Safe to call more than once."""
-    while _FIREWALL_UNDO:
-        undo = _FIREWALL_UNDO.pop()
+def _cleanup_firewall(tag: str | None = None) -> None:
+    """Undo rules added by _open_firewall() (only those with `tag`, or all). Safe to repeat."""
+    for entry in list(reversed(_FIREWALL_UNDO)):
+        entry_tag, undo = entry
+        if tag is not None and entry_tag != tag:
+            continue
+        _FIREWALL_UNDO.remove(entry)
         try:
             undo()
             print("Firewall rule removed.")
@@ -5253,6 +5383,157 @@ def _decide_firewall(host: str, open_firewall: bool, no_firewall: bool, source_a
                 print()
                 raise SystemExit(1)
     return True, source
+
+
+# ---------------------------------------------------------------------------
+# Runtime state of the Web UI listener, VPN-only switch, deploy to this machine
+# ---------------------------------------------------------------------------
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_RUNTIME: dict = {"host": "127.0.0.1", "port": 8765, "mode": "loopback"}  # mode: loopback|public|vpn
+_CURRENT_SERVER: dict = {"server": None}
+_PENDING_REBIND: dict = {}
+_TUNNEL_DEVICE = "tun0"
+
+
+def _is_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _tunnel_ip(dev: str = _TUNNEL_DEVICE) -> str:
+    """IPv4 address of the OpenVPN tunnel interface on this machine ('' if it is down)."""
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", dev],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return ""
+    match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/", out)
+    return match.group(1) if match else ""
+
+
+def web_access_payload() -> dict:
+    config = load_server_config() or {}
+    return {
+        "linux": _is_linux(),
+        "initialized": bool(config.get("server_initialized")),
+        "host": _RUNTIME["host"],
+        "port": _RUNTIME["port"],
+        "mode": _RUNTIME["mode"],
+        "tunnel_ip": _tunnel_ip() if _is_linux() else "",
+        "password_set": _AUTH is not None,
+        "is_root": _is_root(),
+    }
+
+
+def switch_to_vpn_only() -> dict:
+    """Move the Web UI from its current address to this machine's VPN tunnel address.
+
+    The listener is re-bound shortly after this returns (so the reply can still
+    be delivered). The public firewall rule is removed once the new listener is up.
+    """
+    if not _is_linux():
+        raise ValueError("Switching to VPN-only access is only supported on Linux.")
+    if _RUNTIME["mode"] == "vpn":
+        raise ValueError("The Web UI is already VPN-only.")
+    if _AUTH is None:
+        raise ValueError("Set a password first (restart the app with a password) before exposing it on the VPN.")
+    ip = _tunnel_ip()
+    if not ip:
+        raise ValueError(
+            f"The VPN tunnel interface ({_TUNNEL_DEVICE}) is not up. Deploy the server to this "
+            "machine and make sure OpenVPN is running first."
+        )
+    port = _RUNTIME["port"]
+    result = _open_firewall(port, None, interface=_TUNNEL_DEVICE, tag="tunnel")
+    if result == "failed":
+        raise RuntimeError(
+            "Could not open the Web UI port on the VPN interface (firewall change failed). "
+            "The app needs root or passwordless sudo; nothing was changed."
+        )
+    _ALLOWED_HOSTS.add(ip.lower())
+    _PENDING_REBIND["host"] = ip
+
+    def _kick() -> None:
+        server = _CURRENT_SERVER.get("server")
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.shutdown()
+
+    threading.Timer(0.5, _kick).start()
+    return {"ok": True, "tunnel_ip": ip, "port": port, "url": f"http://{ip}:{port}/"}
+
+
+def deploy_local_from_payload(payload: dict) -> dict:
+    """Deploy the generated server setup to this machine using the Linux deploy script."""
+    if not _is_linux():
+        raise ValueError("Deploying to this machine is only supported on Linux.")
+    server_dir = os.path.join(BASE_DIR, "server")
+    if not os.path.isfile(os.path.join(server_dir, "server.conf")):
+        raise ValueError("Server is not initialized yet (server/server.conf not found).")
+    script_src = os.path.join(
+        getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))),
+        "deploy_ovpn_server_linux.sh",
+    )
+    if not os.path.isfile(script_src):
+        raise ValueError("deploy_ovpn_server_linux.sh was not found.")
+
+    import tempfile
+
+    work = tempfile.mkdtemp(prefix="ezovpn_deploy_")  # mode 0700
+    try:
+        shutil.copytree(server_dir, os.path.join(work, "server"))
+        script = os.path.join(work, "deploy_ovpn_server_linux.sh")
+        with open(script_src, "rb") as src, open(script, "wb") as dst:
+            dst.write(src.read().replace(b"\r\n", b"\n"))  # force LF endings
+        os.chmod(script, 0o700)
+
+        cmd = ["bash", script]
+        if not _is_root():
+            if not shutil.which("sudo"):
+                raise ValueError("Root is required and sudo was not found. Start the app as root.")
+            cmd = ["sudo", "-n"] + cmd  # never wait for a password in the background
+        print("Running: " + " ".join(cmd[:-1] + ["deploy_ovpn_server_linux.sh"]))
+        proc = subprocess.run(cmd, cwd=work, capture_output=True, text=True, timeout=900)
+        output = (proc.stdout or "") + (proc.stderr or "")
+        print(output)
+        if proc.returncode != 0:
+            if "password is required" in output or "a terminal is required" in output:
+                raise ValueError(
+                    "Root privileges are required. Start the app with sudo, or enable passwordless "
+                    "sudo for this user, then try again."
+                )
+            raise RuntimeError(f"Deployment script exited with status {proc.returncode}. See output above.")
+        return {"deployed": True}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _start_sudo_keepalive() -> None:
+    """Ask for the sudo password once and keep the credential fresh while the app runs.
+
+    Lets the Deploy / VPN-only buttons (which use `sudo -n`) work without running the
+    whole app as root. While the app runs, anything it launches can use sudo.
+    """
+    if _is_root():
+        return
+    if not shutil.which("sudo"):
+        raise SystemExit("--sudo-keepalive needs sudo, which was not found.")
+    if not (sys.stdin and sys.stdin.isatty()):
+        raise SystemExit("--sudo-keepalive needs a terminal to ask for the sudo password.")
+    print("Authenticating sudo (kept fresh until the app exits)...")
+    if subprocess.run(["sudo", "-v"]).returncode != 0:
+        raise SystemExit("sudo authentication failed.")
+
+    def _loop() -> None:
+        while True:
+            time.sleep(60)
+            with contextlib.suppress(Exception):
+                subprocess.run(["sudo", "-n", "-v"], capture_output=True, timeout=30)
+
+    threading.Thread(target=_loop, daemon=True).start()
 
 
 def _is_headless() -> bool:
@@ -5340,6 +5621,10 @@ def _parse_args(argv=None):
     parser.add_argument("--open-firewall", action="store_true",
                         help="Open the Web UI port in the server firewall (firewalld/ufw/iptables) "
                              "until the app exits. Needs root or sudo. Only with a non-loopback --host.")
+    parser.add_argument("--sudo-keepalive", action="store_true",
+                        help="Ask for the sudo password once and keep it fresh while the app runs, so the "
+                             "web buttons that need root (deploy to this machine, VPN-only) work without "
+                             "running the whole app as root.")
     parser.add_argument("--no-firewall", action="store_true",
                         help="Never touch the firewall (also skips the prompt).")
     parser.add_argument("--firewall-source", metavar="IP_OR_CIDR",
@@ -5362,7 +5647,7 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
         explicit_port: bool = False, idle_shutdown: bool = True,
         no_password: bool = False, ask_password: bool = False,
         allowed_hosts=(), open_firewall: bool = False, no_firewall: bool = False,
-        firewall_source: str | None = None) -> None:
+        firewall_source: str | None = None, sudo_keepalive: bool = False) -> None:
     setup_logging()
     _stop_previous_instance_if_needed()
 
@@ -5396,6 +5681,8 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
     if no_password and len(_ALLOWED_HOSTS) > 2:
         raise SystemExit("Refusing --no-password together with --allowed-host.")
     _configure_password(host, headless, no_password, ask_password)
+    if sudo_keepalive:
+        _start_sudo_keepalive()
     fw_open, fw_source = _decide_firewall(host, open_firewall, no_firewall, firewall_source)
     if _AUTH is not None:
         print("Password protection is ON. Sign in with the password you just set.")
@@ -5414,6 +5701,8 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
         raise OSError(f"No available local port found for the Web GUI: {last_error}")
 
     _touch_activity()
+    _RUNTIME.update(host=host, port=port, mode="loopback" if host in _LOOPBACK_HOSTS else "public")
+    _CURRENT_SERVER["server"] = server
     _write_instance_lock(port)
     atexit.register(_remove_instance_lock)
     atexit.register(_cleanup_firewall)
@@ -5422,6 +5711,8 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
         signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
     if fw_open:
         _open_firewall(port, fw_source)
+    global _FW_ALLOW_PROMPT
+    _FW_ALLOW_PROMPT = False  # later firewall changes (web buttons) must not wait for a password
     if idle_shutdown:
         _start_idle_shutdown_watcher(server)
 
@@ -5435,7 +5726,25 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
 
     try:
-        server.serve_forever()
+        while True:
+            server.serve_forever()
+            target = _PENDING_REBIND.pop("host", None)
+            if not target:
+                break
+            # Switch the listener (e.g. public address -> VPN tunnel address).
+            old_host = host
+            server.server_close()
+            try:
+                server = ThreadingHTTPServer((target, port), ToolkitHandler)
+                host = target
+                _RUNTIME.update(host=host, mode="vpn")
+                print(f"Web UI now listening on http://{host}:{port}/ (VPN only).")
+                _cleanup_firewall("public")
+            except OSError as exc:
+                print(f"Could not listen on {target}:{port} ({exc}); staying on {old_host}.")
+                _cleanup_firewall("tunnel")
+                server = ThreadingHTTPServer((old_host, port), ToolkitHandler)
+            _CURRENT_SERVER["server"] = server
     finally:
         _cleanup_firewall()
         _remove_instance_lock()
@@ -5457,4 +5766,5 @@ if __name__ == "__main__":
         open_firewall=_args.open_firewall,
         no_firewall=_args.no_firewall,
         firewall_source=_args.firewall_source,
+        sudo_keepalive=_args.sudo_keepalive,
     )

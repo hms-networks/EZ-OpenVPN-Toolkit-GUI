@@ -41,6 +41,7 @@ Works with `python web_app.py` and the built executables.
 | `--no-idle-timeout` | Do not shut down after 90 seconds without web activity. |
 | `--allowed-host NAME_OR_IP` | Also accept requests addressed to this hostname/IP (repeatable). With a non-loopback `--host`, the machine's own address is accepted automatically. Requires a password. |
 | `--open-firewall` | Open the Web UI port in the server firewall (firewalld, ufw or iptables) until the app exits. Needs root or `sudo`. |
+| `--sudo-keepalive` | Ask for the sudo password once at startup and keep it fresh while the app runs, so the "This Machine" buttons below work without running the whole app as root. |
 | `--no-firewall` | Never touch the firewall (also skips the prompt). |
 | `--firewall-source IP_OR_CIDR` | Restrict the firewall rule to this source. Default: your ssh client's IP. Use `any` for no restriction. |
 | `--no-password` | Do not require a password. Only allowed with a loopback `--host`. |
@@ -67,6 +68,15 @@ Binding to a non-loopback address makes the app reachable from the network. Use 
 ```
 
 With a non-loopback `--host` the app asks whether to open the port in the firewall (or use `--open-firewall`). By default the rule only allows your ssh client's IP, is added at runtime (firewalld) and removed when the app exits. `kill -9` or a crash skips the cleanup: a firewalld rule then disappears on reload or reboot, but ufw/iptables rules stay until you remove them. The app does not change a cloud provider's firewall (for example a Linode Cloud Firewall); open the port there yourself.
+
+### Deploying To This Machine And VPN-Only Access (Linux)
+
+On Linux, once the server is initialized, a **This Machine** panel appears under the Server section:
+
+- **Deploy Server Setup To This Machine** runs the same deploy script as the Linux package directly on the machine the app is running on (installs OpenVPN, copies the files to `/etc/openvpn/server`, configures the firewall and SELinux, starts the service) and shows its output. It needs root: start the app with `--sudo-keepalive`, with `sudo`, or have passwordless sudo.
+- **Make Web UI VPN-Only** stops the Web UI listening on its public address and moves it to this machine's VPN tunnel address (the `tun0` address, e.g. `http://10.0.0.1:8765/`). The port is opened on the VPN interface first, then the listener moves, then the public firewall rule is removed. Reconnect from a device that is on the VPN and sign in again. It needs the tunnel to be up (deploy first) and a password set. The VPN-side firewall rule is runtime-only and is removed when the app exits.
+
+The OpenVPN management interface is bound to `127.0.0.1` only. When deploying on SELinux systems the script also labels the management port and points OpenVPN's log, status and IP-pool files at locations its SELinux policy allows.
 
 ### Running On A Remote Server Over SSH
 
