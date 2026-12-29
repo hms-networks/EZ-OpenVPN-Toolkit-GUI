@@ -39,6 +39,10 @@ Works with `python web_app.py` and the built executables.
 | `--host ADDR` | Address to bind. Default `127.0.0.1`. |
 | `--no-browser` | Do not open a browser. |
 | `--no-idle-timeout` | Do not shut down after 90 seconds without web activity. |
+| `--allowed-host NAME_OR_IP` | Also accept requests addressed to this hostname/IP (repeatable). With a non-loopback `--host`, the machine's own address is accepted automatically. Requires a password. |
+| `--open-firewall` | Open the Web UI port in the server firewall (firewalld, ufw or iptables) until the app exits. Needs root or `sudo`. |
+| `--no-firewall` | Never touch the firewall (also skips the prompt). |
+| `--firewall-source IP_OR_CIDR` | Restrict the firewall rule to this source. Default: your ssh client's IP. Use `any` for no restriction. |
 | `--no-password` | Do not require a password. Only allowed with a loopback `--host`. |
 | `--ask-password` | Prompt for a password even on a desktop session. |
 
@@ -53,6 +57,16 @@ When no display is available (for example over SSH), the executable asks for the
 - After 5 failed attempts in a minute, sign-in is blocked until the minute is up.
 - For unattended starts, set the `EZ_OVPN_PASSWORD` environment variable (at least 8 characters). Without a terminal and without this variable, a headless start is refused.
 - On a desktop session the app is not password protected unless you pass `--ask-password` or set `EZ_OVPN_PASSWORD`. A non-loopback `--host` always requires a password.
+
+### Reaching The Web GUI By Public IP
+
+Binding to a non-loopback address makes the app reachable from the network. Use it only for temporary setups and keep the password strong: traffic is plain HTTP, so the password and session cookie are not encrypted in transit.
+
+```bash
+./EZ-OpenVPN-Toolkit-Web --port 8765 --host 0.0.0.0 --no-idle-timeout
+```
+
+With a non-loopback `--host` the app asks whether to open the port in the firewall (or use `--open-firewall`). By default the rule only allows your ssh client's IP, is added at runtime (firewalld) and removed when the app exits. `kill -9` or a crash skips the cleanup: a firewalld rule then disappears on reload or reboot, but ufw/iptables rules stay until you remove them. The app does not change a cloud provider's firewall (for example a Linode Cloud Firewall); open the port there yourself.
 
 ### Running On A Remote Server Over SSH
 

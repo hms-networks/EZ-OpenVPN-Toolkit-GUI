@@ -1679,6 +1679,7 @@ threading.Thread(target=_prune_jobs, daemon=True).start()
 # ---------------------------------------------------------------------------
 # Optional password protection for the Web GUI
 # ---------------------------------------------------------------------------
+_ALLOWED_HOSTS: set[str] = {"127.0.0.1", "localhost"}  # Host/Origin hostnames accepted
 _AUTH: dict | None = None          # {"salt": bytes, "hash": bytes} when enabled
 _SESSIONS: dict[str, float] = {}   # session token -> expiry timestamp
 _SESSIONS_LOCK = threading.Lock()
@@ -1785,7 +1786,7 @@ class ToolkitHandler(BaseHTTPRequestHandler):
 
         # The port is not compared: an ssh tunnel may expose the server on a
         # different local port. The hostname check is what stops DNS rebinding.
-        return hostname in {"127.0.0.1", "localhost"}
+        return hostname in _ALLOWED_HOSTS
 
     def _is_valid_origin(self) -> bool:
         """Reject cross-origin browser requests."""
@@ -1797,8 +1798,7 @@ class ToolkitHandler(BaseHTTPRequestHandler):
             parsed = urlparse(origin)
             return (
                 parsed.scheme == "http"
-                and (parsed.hostname or "").lower()
-                in {"127.0.0.1", "localhost"}
+                and (parsed.hostname or "").lower() in _ALLOWED_HOSTS
             )
         except ValueError:
             return False
@@ -4907,6 +4907,7 @@ def _request_app_exit(server: ThreadingHTTPServer) -> None:
     # Final fallback on any platform.
     time.sleep(5)
     logging.warning("Forced process exit after shutdown timeout.")
+    _cleanup_firewall()
     os._exit(0)
 
   threading.Thread(target=_do_exit, daemon=True).start()
@@ -5049,6 +5050,211 @@ def _prompt_port_styled(default_port: int) -> int | None:
   return result["port"]
 
 
+# ---------------------------------------------------------------------------
+# Optional firewall opening for remote access (Linux only)
+# ---------------------------------------------------------------------------
+_FIREWALL_UNDO: list = []   # callables that remove whatever rule we added
+
+
+def _fw_run(cmd):
+    """Run a firewall command, through sudo when not root."""
+    full = list(cmd)
+    if hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+        full = ["sudo"] + full
+        if not (sys.stdin and sys.stdin.isatty()):
+            full.insert(1, "-n")  # never hang on a password prompt
+    return subprocess.run(full, capture_output=True, text=True, timeout=60)
+
+
+def _default_route_device() -> str:
+    try:
+        out = subprocess.run(["ip", "route", "show", "default"],
+                             capture_output=True, text=True, timeout=10).stdout.split()
+        return out[out.index("dev") + 1] if "dev" in out else ""
+    except Exception:
+        return ""
+
+
+def _local_ip_for_default_route() -> str:
+    """Primary local IPv4 address (no packets are sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))
+            return sock.getsockname()[0]
+    except Exception:
+        return ""
+
+
+def _ssh_client_ip() -> str:
+    for var in ("SSH_CONNECTION", "SSH_CLIENT"):
+        parts = os.environ.get(var, "").split()
+        if parts:
+            return parts[0]
+    return ""
+
+
+def _normalize_source(value: str) -> str | None:
+    """Return a normalized IP/CIDR string, or None for 'any'. Raises ValueError if invalid."""
+    import ipaddress
+
+    value = value.strip()
+    if value.lower() in ("any", "all", "*", "0.0.0.0/0"):
+        return None
+    return str(ipaddress.ip_network(value, strict=False))
+
+
+def _detect_firewall() -> str | None:
+    if shutil.which("firewall-cmd"):
+        r = _fw_run(["firewall-cmd", "--state"])
+        if r.returncode == 0 and "running" in r.stdout:
+            return "firewalld"
+    if shutil.which("ufw"):
+        r = _fw_run(["ufw", "status"])
+        if "Status: active" in r.stdout:
+            return "ufw"
+    if shutil.which("iptables"):
+        return "iptables"
+    return None
+
+
+def _open_firewall(port: int, source: str | None) -> bool:
+    """Allow tcp/port (optionally only from `source`) until _cleanup_firewall() runs.
+
+    Rules are added at runtime only where the backend supports it (firewalld),
+    and removed again on exit. An already-existing identical rule is left alone.
+    """
+    if not sys.platform.startswith("linux"):
+        print("Firewall opening is only supported on Linux; skipping.")
+        return False
+
+    backend = _detect_firewall()
+    desc = f"tcp/{port} from {source or 'anywhere'}"
+    if backend is None:
+        print("No supported firewall (firewalld, ufw, iptables) found; nothing opened.")
+        return False
+
+    try:
+        if backend == "firewalld":
+            dev = _default_route_device()
+            zone = ""
+            if dev:
+                r = _fw_run(["firewall-cmd", f"--get-zone-of-interface={dev}"])
+                zone = r.stdout.strip() if r.returncode == 0 else ""
+            if not zone:
+                zone = _fw_run(["firewall-cmd", "--get-default-zone"]).stdout.strip()
+            if source:
+                fam = "ipv6" if ":" in source else "ipv4"
+                rule = (f'rule family="{fam}" source address="{source}" '
+                        f'port port="{port}" protocol="tcp" accept')
+                q, add, rem = "--query-rich-rule=", "--add-rich-rule=", "--remove-rich-rule="
+                arg = rule
+            else:
+                q, add, rem = "--query-port=", "--add-port=", "--remove-port="
+                arg = f"{port}/tcp"
+            base = ["firewall-cmd", f"--zone={zone}"]
+            if _fw_run(base + [q + arg]).returncode == 0:
+                print(f"Firewall (firewalld/{zone}): rule for {desc} already exists; leaving it as is.")
+                return True
+            r = _fw_run(base + [add + arg])  # runtime only: gone after a firewalld reload/reboot
+            if r.returncode != 0:
+                print(f"Could not open the firewall: {r.stderr.strip() or r.stdout.strip()}")
+                return False
+            _FIREWALL_UNDO.append(lambda: _fw_run(base + [rem + arg]))
+            print(f"Firewall (firewalld/{zone}): opened {desc} (runtime only; removed on exit).")
+            return True
+
+        if backend == "ufw":
+            args = (["from", source] if source else []) + (
+                ["to", "any", "port", str(port), "proto", "tcp"] if source else [f"{port}/tcp"])
+            r = _fw_run(["ufw", "allow"] + args)
+            if r.returncode != 0:
+                print(f"Could not open the firewall: {r.stderr.strip() or r.stdout.strip()}")
+                return False
+            if "existing" in r.stdout.lower():
+                print(f"Firewall (ufw): rule for {desc} already exists; leaving it as is.")
+                return True
+            _FIREWALL_UNDO.append(lambda: _fw_run(["ufw", "delete", "allow"] + args))
+            print(f"Firewall (ufw): opened {desc} (removed on exit).")
+            return True
+
+        # iptables
+        tool = "ip6tables" if source and ":" in source else "iptables"
+        rule = ["INPUT", "-p", "tcp", "--dport", str(port)] + (["-s", source] if source else []) + ["-j", "ACCEPT"]
+        if _fw_run([tool, "-C"] + rule).returncode == 0:
+            print(f"Firewall ({tool}): rule for {desc} already exists; leaving it as is.")
+            return True
+        r = _fw_run([tool, "-I", "INPUT", "1"] + rule[1:])
+        if r.returncode != 0:
+            print(f"Could not open the firewall: {r.stderr.strip() or r.stdout.strip()}")
+            return False
+        _FIREWALL_UNDO.append(lambda: _fw_run([tool, "-D"] + rule))
+        print(f"Firewall ({tool}): opened {desc} (removed on exit; not saved to disk).")
+        return True
+    except Exception as exc:
+        print(f"Could not open the firewall: {exc}")
+        return False
+
+
+def _cleanup_firewall() -> None:
+    """Undo every rule added by _open_firewall(). Safe to call more than once."""
+    while _FIREWALL_UNDO:
+        undo = _FIREWALL_UNDO.pop()
+        try:
+            undo()
+            print("Firewall rule removed.")
+        except Exception as exc:
+            logging.warning(f"Could not remove firewall rule: {exc}")
+
+
+def _decide_firewall(host: str, open_firewall: bool, no_firewall: bool, source_arg: str | None):
+    """Resolve whether to open the firewall and from where. Returns (do_open, source)."""
+    loopback = host in ("127.0.0.1", "localhost", "::1")
+    interactive = bool(sys.stdin and sys.stdin.isatty())
+    if loopback or no_firewall or not sys.platform.startswith("linux"):
+        return False, None
+
+    source = None
+    have_source = False
+    if source_arg is not None:
+        try:
+            source = _normalize_source(source_arg)
+        except ValueError:
+            raise SystemExit(f"Invalid --firewall-source: {source_arg!r}")
+        have_source = True
+    elif _ssh_client_ip():
+        source = _normalize_source(_ssh_client_ip())
+        have_source = True
+
+    if not open_firewall:
+        if not interactive:
+            return False, None
+        who = f"only from {source} (your ssh client)" if have_source and source else "from anywhere" if have_source else "for a source you choose"
+        try:
+            ans = input(f"Open the Web UI port in the firewall {who} until the app exits? [Y/n]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            raise SystemExit(1)
+        if ans not in ("", "y", "yes"):
+            return False, None
+
+    if not have_source:
+        if not interactive:
+            raise SystemExit(
+                "Cannot tell which address to allow. Pass --firewall-source IP/CIDR (or 'any')."
+            )
+        while True:
+            try:
+                raw = input("Allow from which IP/CIDR (or 'any'): ").strip()
+                source = _normalize_source(raw)
+                break
+            except ValueError:
+                print("Enter an IP address, a CIDR such as 203.0.113.0/24, or 'any'.")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                raise SystemExit(1)
+    return True, source
+
+
 def _is_headless() -> bool:
     """True on Linux sessions with no display (e.g. over ssh)."""
     if sys.platform.startswith("linux"):
@@ -5128,6 +5334,17 @@ def _parse_args(argv=None):
     parser.add_argument("--port", type=int, help="Web UI TCP port (1-65535). Skips the port prompt.")
     parser.add_argument("--host", default="127.0.0.1",
                         help="Address to bind (default 127.0.0.1; reach it remotely via an ssh tunnel).")
+    parser.add_argument("--allowed-host", action="append", default=[], metavar="NAME_OR_IP",
+                        help="Also accept requests addressed to this hostname/IP (repeatable), "
+                             "e.g. the server's public IP. Requires a password.")
+    parser.add_argument("--open-firewall", action="store_true",
+                        help="Open the Web UI port in the server firewall (firewalld/ufw/iptables) "
+                             "until the app exits. Needs root or sudo. Only with a non-loopback --host.")
+    parser.add_argument("--no-firewall", action="store_true",
+                        help="Never touch the firewall (also skips the prompt).")
+    parser.add_argument("--firewall-source", metavar="IP_OR_CIDR",
+                        help="Restrict the firewall rule to this source (default: your ssh client's IP; "
+                             "use 'any' for no restriction).")
     parser.add_argument("--no-browser", action="store_true", help="Do not open a browser.")
     parser.add_argument("--no-password", action="store_true",
                         help="Do not require a password (loopback only).")
@@ -5143,7 +5360,9 @@ def _parse_args(argv=None):
 
 def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
         explicit_port: bool = False, idle_shutdown: bool = True,
-        no_password: bool = False, ask_password: bool = False) -> None:
+        no_password: bool = False, ask_password: bool = False,
+        allowed_hosts=(), open_firewall: bool = False, no_firewall: bool = False,
+        firewall_source: str | None = None) -> None:
     setup_logging()
     _stop_previous_instance_if_needed()
 
@@ -5165,7 +5384,19 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
         # Popup failed: ask on the terminal instead of silently using the default.
         port = _prompt_port_terminal(port)
 
+    for name in allowed_hosts:
+        name = name.strip().lower()
+        if name:
+            _ALLOWED_HOSTS.add(name)
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        # Accept requests addressed to this machine's own address.
+        own = host if host not in ("0.0.0.0", "::") else _local_ip_for_default_route()
+        if own:
+            _ALLOWED_HOSTS.add(own.lower())
+    if no_password and len(_ALLOWED_HOSTS) > 2:
+        raise SystemExit("Refusing --no-password together with --allowed-host.")
     _configure_password(host, headless, no_password, ask_password)
+    fw_open, fw_source = _decide_firewall(host, open_firewall, no_firewall, firewall_source)
     if _AUTH is not None:
         print("Password protection is ON. Sign in with the password you just set.")
 
@@ -5185,17 +5416,28 @@ def run(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = True,
     _touch_activity()
     _write_instance_lock(port)
     atexit.register(_remove_instance_lock)
+    atexit.register(_cleanup_firewall)
+    with contextlib.suppress(Exception):
+        # Make `kill`/SIGTERM unwind through the finally block below so rules get removed.
+        signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(0))
+    if fw_open:
+        _open_firewall(port, fw_source)
     if idle_shutdown:
         _start_idle_shutdown_watcher(server)
 
     url = f"http://{host}:{port}/"
     print(f"EZ OpenVPN Toolkit Web GUI is running at {url}")
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        names = sorted(_ALLOWED_HOSTS - {"127.0.0.1", "localhost"})
+        print(f"Accepting requests addressed to: {', '.join(names) or '(none)'}"
+              f"  (add more with --allowed-host)")
     if open_browser:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
 
     try:
         server.serve_forever()
     finally:
+        _cleanup_firewall()
         _remove_instance_lock()
         with contextlib.suppress(Exception):
             server.server_close()
@@ -5211,4 +5453,8 @@ if __name__ == "__main__":
         idle_shutdown=not _args.no_idle_timeout,
         no_password=_args.no_password,
         ask_password=_args.ask_password,
+        allowed_hosts=_args.allowed_host,
+        open_firewall=_args.open_firewall,
+        no_firewall=_args.no_firewall,
+        firewall_source=_args.firewall_source,
     )
