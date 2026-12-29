@@ -87,9 +87,14 @@ elif grep -Ei 'fedora|rhel|centos|rocky|alma' /etc/os-release >/dev/null; then
     ###########################################################################
     # SELinux handling
     ###########################################################################
-    if command -v getenforce >/dev/null 2>&1; then
+    # SELinux is left enforcing by default. Files are relabeled and a custom
+    # port is labeled after deployment (see "SELinux labeling" below).
+    # Set OVPN_SELINUX_PERMISSIVE=1 to force the old behavior (permanently
+    # permissive) if you cannot get OpenVPN working under enforcing mode.
+    if command -v getenforce >/dev/null 2>&1 && \
+       [ "${OVPN_SELINUX_PERMISSIVE:-0}" = "1" ]; then
 
-        log "Setting SELinux to permissive..."
+        warn "OVPN_SELINUX_PERMISSIVE=1: setting SELinux to permissive permanently."
 
         sed -i 's/^SELINUX=.*/SELINUX=permissive/' \
             /etc/selinux/config || true
@@ -359,9 +364,6 @@ firewalld)
         --add-port="${OVPN_PORT}/${OVPN_PROTO}"
 
     firewall-cmd --permanent --zone=external \
-        --add-port=7505/tcp
-
-    firewall-cmd --permanent --zone=external \
         --add-masquerade
 
     if [ -n "$LAN_IF" ]; then
@@ -386,17 +388,6 @@ ufw)
     ufw allow in on "$WAN_IF" \
         to any port "$OVPN_PORT" proto "$OVPN_PROTO"
 
-    ufw allow in on "$WAN_IF" \
-        to any port 7505 proto tcp
-
-    if [ -n "$LAN_IF" ]; then
-
-        ufw allow in on "$LAN_IF" \
-            to any port 7505 proto tcp
-    fi
-
-    ufw allow in on tun0 \
-        to any port 7505 proto tcp
     ;;
 
 ###############################################################################
@@ -418,9 +409,6 @@ nftables)
         "$OVPN_PROTO" dport "$OVPN_PORT" accept \
         2>/dev/null || true
 
-    nft add rule inet ovpn_fw input \
-        tcp dport 7505 accept \
-        2>/dev/null || true
     ;;
 
 ###############################################################################
@@ -438,40 +426,6 @@ iptables)
         -p "$OVPN_PROTO" \
         --dport "$OVPN_PORT" \
         -j ACCEPT
-
-    iptables -C INPUT \
-        -p tcp \
-        --dport 7505 \
-        -j ACCEPT 2>/dev/null || \
-    iptables -I INPUT 1 \
-        -p tcp \
-        --dport 7505 \
-        -j ACCEPT
-
-    iptables -C INPUT \
-        -i tun0 \
-        -p tcp \
-        --dport 7505 \
-        -j ACCEPT 2>/dev/null || \
-    iptables -I INPUT 1 \
-        -i tun0 \
-        -p tcp \
-        --dport 7505 \
-        -j ACCEPT
-
-    if [ -n "$LAN_IF" ]; then
-
-        iptables -C INPUT \
-            -i "$LAN_IF" \
-            -p tcp \
-            --dport 7505 \
-            -j ACCEPT 2>/dev/null || \
-        iptables -I INPUT 1 \
-            -i "$LAN_IF" \
-            -p tcp \
-            --dport 7505 \
-            -j ACCEPT
-    fi
 
     iptables -C FORWARD \
         -i tun0 \
@@ -573,6 +527,35 @@ touch /etc/openvpn/server/openvpn.log
 touch /etc/openvpn/server/openvpn-status.log
 
 ###############################################################################
+# SELinux labeling (only when SELinux is enforcing)
+###############################################################################
+if command -v getenforce >/dev/null 2>&1 && \
+   [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+
+    log "SELinux is enforcing; relabeling OpenVPN files..."
+
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -R /etc/openvpn || warn "restorecon failed."
+    fi
+
+    # The default OpenVPN port is already labeled; a custom port needs a label.
+    if [ "$OVPN_PORT" != "1194" ]; then
+
+        if ! command -v semanage >/dev/null 2>&1; then
+            log "Installing semanage (policycoreutils-python-utils)..."
+            $PKG_MGR install -y policycoreutils-python-utils || \
+                warn "Could not install semanage."
+        fi
+
+        if command -v semanage >/dev/null 2>&1; then
+            semanage port -a -t openvpn_port_t -p "$OVPN_PROTO" "$OVPN_PORT" 2>/dev/null || \
+                semanage port -m -t openvpn_port_t -p "$OVPN_PROTO" "$OVPN_PORT" || \
+                warn "Could not label port $OVPN_PORT/$OVPN_PROTO for SELinux."
+        fi
+    fi
+fi
+
+###############################################################################
 # Enable IPv4 forwarding
 ###############################################################################
 log "Enabling IPv4 forwarding..."
@@ -624,6 +607,12 @@ else
         -n 50 \
         --no-pager
 
+    if command -v getenforce >/dev/null 2>&1 && \
+       [ "$(getenforce 2>/dev/null)" = "Enforcing" ]; then
+        warn "SELinux is enforcing. Check denials with: ausearch -m avc -ts recent"
+        warn "To fall back to the old behavior, re-run with OVPN_SELINUX_PERMISSIVE=1"
+    fi
+
     die "OpenVPN failed to start."
 fi
 
@@ -639,6 +628,6 @@ echo " WAN Interface    : $WAN_IF"
 echo " LAN Interface    : ${LAN_IF:-none}"
 echo " OpenVPN Port     : $OVPN_PORT/$OVPN_PROTO"
 echo " VPN Subnet       : ${OVPN_NETWORK}/${OVPN_CIDR}"
-echo " Management Port  : 7505/tcp"
+echo " Management Port  : 127.0.0.1:7505 (local only)"
 echo "=================================================="
 echo
