@@ -2919,7 +2919,7 @@ INDEX_HTML = r"""<!doctype html>
       },
       clients: {
         title: "Clients",
-        html: `<p>This table lists all known clients and the packages available for each client.</p><p>Use the action buttons to deploy a client package or revoke a client certificate when access should be removed.</p>`,
+        html: `<p>This table lists all known clients and the packages available for each client.</p><p>Use the action buttons to deploy a client package or revoke a client certificate when access should be removed.</p><p><strong>Linux clients using NetworkManager:</strong> after importing the .ovpn file, open the connection's IPv4 settings and tick <em>Use this connection only for resources on its network</em> (or run <code>nmcli connection modify &lt;name&gt; ipv4.never-default yes</code>). Otherwise NetworkManager sends all of the client's internet traffic into the VPN and the client appears to lose internet access. The VPN is a split tunnel: only the VPN and client networks go through it.</p>`,
       },
       subnets: {
         title: "Subnets",

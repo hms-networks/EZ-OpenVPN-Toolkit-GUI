@@ -92,6 +92,19 @@ ssh -L 8765:127.0.0.1:8765 user@server
 
 Keep the default `--host 127.0.0.1` and use the tunnel. The Web GUI generates certificates and keys, so avoid exposing it directly with `--host 0.0.0.0`. On Linux the server needs `openssl` and `openvpn` installed.
 
+## Connecting Linux Clients (NetworkManager)
+
+The generated server configuration is a **split tunnel**: it pushes only the VPN tunnel network and the client networks, never a default route or DNS servers. Internet traffic keeps using the client's normal gateway.
+
+NetworkManager does not honor that by default. After importing a client `.ovpn` file, mark the connection as "only for resources on its network", or all internet traffic is sent into the VPN and the client appears to lose internet access (the server does not NAT client internet traffic):
+
+```bash
+nmcli connection modify "<connection name>" ipv4.never-default yes
+nmcli connection down "<connection name>"; nmcli connection up "<connection name>"
+```
+
+In the GUI this is the IPv4 setting **Use this connection only for resources on its network**. To check, connect and run `ip route get 1.1.1.1`: it should go via your normal interface (for example `wlo1`), not `tun0`. Running the profile with plain `sudo openvpn --config client.ovpn` is not affected.
+
 ## Build Windows Executable
 
 Use the provided build script:
